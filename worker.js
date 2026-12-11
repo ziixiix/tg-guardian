@@ -71,16 +71,13 @@
  * New-device flow: alert first; owner taps a button, or no reply within
  * the configured time (/set_revoke, default 600 s) and the monitor
  * auto-revokes the session.
- * Code flow: code requested -> alert with three buttons. 拒绝·冻结验证码
- * only burns the code (wrong code 5 times); 拒绝·冻结二级密码 only runs
- * the 2FA protection (fresh code entered correctly, then wrong 2FA
+ * Code flow: code requested -> alert with two buttons. 拒绝·冻结二级密码
+ * runs the 2FA protection (fresh code entered correctly, then wrong 2FA
  * password 5 times to trigger PHONE_PASSWORD_FLOOD; recovery time is estimated
  * by trigger count in 24h (1st-3rd 1h, 4th 6h, 5th+ 24h)). No reply within the configured time (/set_guard,
- * default 300 s) -> the monitor auto-runs the 2FA protection only,
- * because its block lasts until next day while the code-request block
- * often clears sooner. Either protection also locks the owner out of
- * new-device logins for the same period; already-logged-in sessions are
- * unaffected.
+ * default 300 s) -> the monitor auto-runs the 2FA protection.
+ * The protection also locks the owner out of new-device logins for the
+ * same period; already-logged-in sessions are unaffected.
  * Replies to EVERY message from the owner, so the bot is never silent.
  * Flood recovery sync (v1.4.7): a flood record is only an estimate —
  * Telegram never tells us when it really lifts. auth.sendCode itself
@@ -115,14 +112,14 @@
  * write to propagate to the /pending read. The KV record is still
  * written first and stays the source of truth; the /pending poll is the
  * backstop and the monitor dedupes, so a decision is never executed
- * twice. Applies to device allow / revoke and to all three code
- * decisions (allow, freeze code, freeze 2FA, both).
+ * twice. Applies to device allow / revoke and to both code
+ * decisions (allow, freeze 2FA).
  *
  * SECONDS FOR /set_guard AND /set_revoke (v1.4.12): the two timing
  * commands now take seconds (60-3600) instead of minutes; the stored
  * values were already seconds, so existing settings keep working.
  *
- * FLOOD-RECORD RECENCY GUARD (v1.4.13): the freeze's own throwaway
+ * FLOOD-RECORD RECENCY GUARD (v1.4.13): the protection's own throwaway
  * login-flow session looks like a genuine new device, so /sync used to
  * clear the flood record one second after /code-freeze stored it
  * (main account, 2026-11-18 17:01). clearFloodIfActive now refuses to
@@ -1596,7 +1593,7 @@ const HELP_TEXT =
   "/help — 显示本帮助\n" +
   "/start — 启动机器人\n\n" +
   "💡 新设备先告警，600 秒没回复自动注销（/set_revoke 可改）。\n" +
-  "💡 验证码也会告警：同意放行，拒绝冻结验证码或二级密码（恢复时间按 24 小时内触发次数估算）；300 秒没回复自动冻结二级密码（/set_guard 可改）。";
+  "💡 验证码也会告警：同意放行，拒绝冻结二级密码（恢复时间按 24 小时内触发次数估算）；300 秒没回复自动冻结二级密码（/set_guard 可改）。";
 
 // Main menu keyboard. The 添加账号 button is a web_app button
 // (v1.4.37): it opens the Mini App add-account page directly, so
@@ -2048,12 +2045,6 @@ async function clearFloodIfActive(env, ctx, phone, notify = true, guardRecent = 
 function notTriggeredText(t) {
   return /未执行|未开始|中断|失败|^异常|已过期/.test(String(t || ""));
 }
-function codeTriggered(f) {
-  if (f.triggered === true) return true;
-  if (f.triggered === false) return false;
-  if (!f.outcome) return false;
-  return !notTriggeredText(f.outcome);
-}
 function twofaTriggered(f) {
   if (f.twofa_triggered === true) return true;
   if (f.twofa_triggered === false) return false;
@@ -2073,25 +2064,12 @@ function frozenLine(f, loop) {
   if (f.broken) return "已冻结（记录损坏）";
   const rec = fmtTime(f.expected_recovery_at);
   const recText = loop ? "循环保护中" : `预计恢复：${rec}`;
-  const ct = codeTriggered(f);
   const tt = twofaTriggered(f);
   let line;
-  if (f.mode === "2fa") {
-    line = tt ? `Flood保护已触发，${recText}` : "Flood保护未触发";
-  } else if (f.mode === "code") {
-    line = ct ? `验证码已冻结，${recText}` : "验证码冻结未触发";
-  } else if (f.mode === "both") {
-    if (ct && tt) line = `验证码 + Flood保护已触发，${recText}`;
-    else if (ct) line = `验证码已冻结，${recText}；Flood保护未触发`;
-    else if (tt) line = `Flood保护已触发，${recText}；验证码冻结未触发`;
-    else line = "验证码 + Flood保护均未触发";
-  } else {
-    line = `已冻结，${recText}`;
-  }
+  line = tt ? `Flood保护已触发，${recText}` : "Flood保护未触发";
   const recMs = f.expected_recovery_at ? Date.parse(f.expected_recovery_at) : NaN;
-  if (!loop && Number.isFinite(recMs) && Date.now() > recMs && (ct || tt)) line += "（已过预计恢复时间）";
+  if (!loop && Number.isFinite(recMs) && Date.now() > recMs && tt) line += "（已过预计恢复时间）";
   if (f.twofa_outcome && /不需要二级密码|未设二级密码/.test(f.twofa_outcome)) line += "；账号未设二级密码";
-  if (!ct && f.outcome) line += `；验证码：${f.outcome}`;
   return line;
 }
 
@@ -2452,17 +2430,14 @@ if (f &&!f.broken) {
 const rec = f.expected_recovery_at || "";
 const recDate = rec? new Date(rec): null;
 const inWindow = recDate &&!isNaN(recDate.getTime()) && Date.now() < recDate.getTime();
-const ct = codeTriggered(f);
 const tt = twofaTriggered(f);
-const what = f.mode === "2fa"? "Flood保护": f.mode === "code"? "验证码冻结": f.mode === "both"? "验证码冻结 + Flood保护": "冻结";
+const what = "Flood保护";
 out += `最近一次保护：${what}\n` +
 `触发时间：${fmtTime(f.frozen_at)}\n` +
 (f.flood_count ? `触发次数（24 小时内）：第 ${f.flood_count} 次\n` : "") +
-(ct || tt? `预计恢复：${rec? fmtTime(rec): "未知"}\n` +
+(tt? `预计恢复：${rec? fmtTime(rec): "未知"}\n` +
 `当前状态：${!rec ? "限制中（恢复时间未知）" : inWindow ? "限制中" : "已过预计恢复时间"}\n`: `当前状态：未触发限制\n`) +
-`验证码输错：${f.attempts || 0} 次\n` +
-(f.twofa_outcome? `Flood保护：${shortTwofaOutcome(f)}。\n`: "") +
-(f.outcome? `结果：${f.outcome}\n`: "");
+(f.twofa_outcome? `Flood保护：${shortTwofaOutcome(f)}。\n`: "");
 } else if (f) {
 out += "冻结记录损坏，读不出来。\n";
 }
@@ -2658,22 +2633,19 @@ function parseRemovedList(raw) {
 async function handleCodeDecision(env, cb, kind, phone, id) {
 const events = await getCodeEvents(env, phone);
 const item = events.find((c) => String(c.id) === String(id));
-// Legacy "deny" (Worker <= 1.3.7, one 拒绝 button) is treated as
-// deny_2fa here only for the callback text; the stored status stays
-// "deny" so an older monitor still runs its combined protection.
+// The wrong-code freeze is removed: a stale "deny_code" decision (or a
+// legacy "deny" from Worker <= 1.3.7, one 拒绝 button) is treated as
+// deny_2fa, i.e. 2FA/Flood protection only.
+if (kind === "deny_code" || kind === "deny") kind = "deny_2fa";
 const answerText = kind === "allow"? "已同意这次登录"
-: kind === "deny_code"? "已拒绝，正在冻结验证码"
-: kind === "deny_2fa"? "已拒绝，正在冻结二级密码"
-: "已拒绝，正在冻结验证码并触发Flood保护";
+: "已拒绝，正在冻结二级密码";
 await answerCallback(env, cb.id, answerText);
 if (!item) {
 return sendMessage(env, cb.message.chat.id, "⚠️ 没找到这条验证码记录，可能已处理或已过期。");
 }
 if (item.status!== "pending") {
 const done = item.status === "allow"? "已同意"
-: item.status === "deny_code"? "已拒绝·冻结验证码"
-: item.status === "deny_2fa"? "已拒绝·冻结二级密码"
-: "已处理";
+: "已拒绝·冻结二级密码";
 return sendMessage(env, cb.message.chat.id, `这条验证码请求已经是「${done}」状态，不用重复操作。`);
 }
 const decidedAt = new Date().toISOString();
@@ -2686,18 +2658,13 @@ return { next: list, result: {} };
 });
 const verdict = kind === "allow"
 ? "✅ 已同意这次登录请求"
-: kind === "deny_code"
-? "🧊 已拒绝，监控端正在处理，过程中会再收到验证码消息忽略即可。"
-: kind === "deny_2fa"
-? "🔒 已拒绝，监控端正在处理，过程中会再收到验证码消息忽略即可。"
-: "⛔ 已拒绝，监控端正在处理，过程中会再收到验证码消息忽略即可。";
+: "🔒 已拒绝，监控端正在处理，过程中会再收到验证码消息忽略即可。";
 const label = await accountLabelFor(env, phone);
 await editMessage(env, cb.message.chat.id, cb.message.message_id,
 `⚠️ TG Guardian【${label}】：有人正在请求登录验证码！\n\n` +
 verdict);
 if (kind!== "allow") {
-const what = kind === "deny_code"? "冻结验证码功能": kind === "deny_2fa"? "冻结二级密码": "冻结验证码功能并触发Flood保护";
-await sendMessage(env, cb.message.chat.id, `正在${what}，完成后会通知你预计恢复时间。`);
+await sendMessage(env, cb.message.chat.id, `正在冻结二级密码，完成后会通知你预计恢复时间。`);
 }
 }
 
@@ -2987,7 +2954,7 @@ if (phone === undefined) return new Response("Bad Request", { status: 400});
 const fr = await frozenInfo(env, phone);
 if (fr) {
 const recMs = fr.expected_recovery_at ? Date.parse(fr.expected_recovery_at) : NaN;
-if (Number.isFinite(recMs) && Date.now() > recMs && (codeTriggered(fr) || twofaTriggered(fr))) {
+if (Number.isFinite(recMs) && Date.now() > recMs && twofaTriggered(fr)) {
 await clearFloodIfActive(env, ctx, phone);
 }
 }
@@ -3039,20 +3006,15 @@ const pauseNote = paused ? `\n\n${pauseLine(settings)}${settings.pause_until ===
 const alertText = paused
 ? `⚠️ TG Guardian【${label}】：有人正在请求登录验证码！\n\n` +
 "是你本人在登录吗？\n\n" +
-"🧊 拒绝·冻结验证码：约 1 小时收不到验证码。\n" +
 "🔒 拒绝·冻结二级密码：触发洪水保护，恢复时间按触发次数估算，期间谁都登不上去。" + pauseNote
 : `⚠️ TG Guardian【${label}】：有人正在请求登录验证码！\n\n` +
 "是你本人在登录吗？\n\n" +
-"🧊 拒绝·冻结验证码：约 1 小时收不到验证码。\n" +
 "🔒 拒绝·冻结二级密码：触发洪水保护，恢复时间按触发次数估算，期间谁都登不上去。\n" +
 `${guardSec} 秒内没回复会自动冻结二级密码。`;
 const kb = {
 inline_keyboard: [
 [{ text: "✅ 同意", callback_data: `code_allow:${phone}:${item.id}` }],
-[
-{ text: "🧊 拒绝·冻结验证码", callback_data: `code_deny_code:${phone}:${item.id}` },
-{ text: "🔒 拒绝·冻结二级密码", callback_data: `code_deny_2fa:${phone}:${item.id}` },
-],
+[{ text: "🔒 拒绝·冻结二级密码", callback_data: `code_deny_2fa:${phone}:${item.id}` }],
 ],
 };
 // Alerts off (/alert_off): still store the event so the monitor can
@@ -3201,18 +3163,11 @@ rec.frozen_at = record.frozen_at;
 rec.expected_recovery_at = record.expected_recovery_at;
 return { next: events, result: {} };
 });
+// The wrong-code freeze is removed: the result line only reports the
+// 2FA/Flood protection, whatever mode an older monitor sent.
 let line;
-if (record.mode === "2fa") {
 line = `[${record.frozen_at}] Flood保护：${shortTwofaOutcome(record)}` +
 (twofaTriggered(record) && record.expected_recovery_at? `，预计恢复 ${record.expected_recovery_at}`: "");
-} else if (record.mode === "code") {
-line = `[${record.frozen_at}] 验证码冻结：` +
-(codeTriggered(record) && record.expected_recovery_at? `已触发，预计恢复 ${record.expected_recovery_at}`: `未触发，${record.outcome}`);
-} else {
-line = `[${record.frozen_at}] 验证码冻结：` +
-(codeTriggered(record) && record.expected_recovery_at? `已触发，预计恢复 ${record.expected_recovery_at}`: "未触发");
-if (record.twofa_outcome) line += `；Flood保护：${shortTwofaOutcome(record)}`;
-}
 await appendAlert(env, phone, line);
 return Response.json({ ok: true, ...(floodCount ? { flood_count: floodCount, estimate_hours: estimateHours, expected_recovery_at: record.expected_recovery_at } : {}), ...(sustainOut ? { sustain: sustainOut } : {}) });
 }
@@ -3348,9 +3303,11 @@ if (parts.length >= 2) return { phone: parts[0], id: parts.slice(1).join(":")};
 return { phone: firstPhone, id: parts[0]};
 };
 if (data.startsWith("code_allow:")) { const p = parseCb("code_allow:"); await handleCodeDecision(env, cb, "allow", p.phone, p.id); ctx.waitUntil(sendWakeup(env, `code_allow:${p.phone}:${p.id}:${Math.floor(Date.now()/1000)}`)); return;}
-if (data.startsWith("code_deny_code:")) { const p = parseCb("code_deny_code:"); await handleCodeDecision(env, cb, "deny_code", p.phone, p.id); ctx.waitUntil(sendWakeup(env, `code_deny_code:${p.phone}:${p.id}:${Math.floor(Date.now()/1000)}`)); return;}
+// A stale "code_deny_code" button (sent before the wrong-code freeze was
+// removed) is treated as deny_2fa: 2FA/Flood protection only.
+if (data.startsWith("code_deny_code:")) { const p = parseCb("code_deny_code:"); await handleCodeDecision(env, cb, "deny_2fa", p.phone, p.id); ctx.waitUntil(sendWakeup(env, `code_deny_2fa:${p.phone}:${p.id}:${Math.floor(Date.now()/1000)}`)); return;}
 if (data.startsWith("code_deny_2fa:")) { const p = parseCb("code_deny_2fa:"); await handleCodeDecision(env, cb, "deny_2fa", p.phone, p.id); ctx.waitUntil(sendWakeup(env, `code_deny_2fa:${p.phone}:${p.id}:${Math.floor(Date.now()/1000)}`)); return;}
-if (data.startsWith("code_deny:")) { const p = parseCb("code_deny:"); await handleCodeDecision(env, cb, "deny", p.phone, p.id); ctx.waitUntil(sendWakeup(env, `code_deny:${p.phone}:${p.id}:${Math.floor(Date.now()/1000)}`)); return;}
+if (data.startsWith("code_deny:")) { const p = parseCb("code_deny:"); await handleCodeDecision(env, cb, "deny_2fa", p.phone, p.id); ctx.waitUntil(sendWakeup(env, `code_deny_2fa:${p.phone}:${p.id}:${Math.floor(Date.now()/1000)}`)); return;}
 if (data.startsWith("allow:")) { const p = parseCb("allow:"); await handleDecision(env, cb, "allow", p.phone, p.id); ctx.waitUntil(sendWakeup(env, `allow:${p.phone}:${p.id}:${Math.floor(Date.now()/1000)}`)); return;}
 if (data.startsWith("revoke:")) { const p = parseCb("revoke:"); await handleDecision(env, cb, "revoke", p.phone, p.id); ctx.waitUntil(sendWakeup(env, `revoke:${p.phone}:${p.id}:${Math.floor(Date.now()/1000)}`)); return;}
 if (data.startsWith("sustain_flood_on:")) { const parts = data.split(":"); const minutes = parseInt(parts[1] || '', 10); const phone = normalizePhone(parts[2] || ''); if (phone && minutes >= 1 && minutes <= SUSTAIN_MAX_MIN) { const s = await setSustain(env, phone, minutes); ctx.waitUntil(sendWakeup(env)); await answerCallback(env, cb.id, `已开启，${minutes} 分钟后触发`); await sendMessage(env, cb.message.chat.id, `✅ 持续Flood保护已开启【${displayPhone(phone)}】\n${minutes} 分钟后（${fmtTime(s.trigger_at)}）自动触发一次 Flood 保护。\n\n下面可以改成循环或指定次数；不选就是只触发一次，到时间自动关闭；随时用 /sustain_flood_off 取消。`, true, sustainPickerKeyboard(phone, s)); } else { await answerCallback(env, cb.id, "时间无效"); } return; }
