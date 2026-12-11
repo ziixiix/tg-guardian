@@ -1,5 +1,5 @@
 /**
- * TG Guardian Worker v1.4.40
+ * TG Guardian Worker v1.4.41
  * Cloudflare Worker + KV (TG_GUARD_DATA) + Telegram Bot API.
  * Env: BOT_TOKEN, OWNER_ID, WEBHOOK_SECRET, KV binding TG_GUARD_DATA.
  * State backend (v1.4.40): STATE_BACKEND = "kv" (default) keeps the
@@ -462,7 +462,7 @@
  * endpoints, never to KV or D1 directly.
  */
 
-const VERSION = "1.4.40";
+const VERSION = "1.4.41";
 
 // Wake-up marker (v1.4.9): sent as a short bot message after any decision
 // button tap so the monitor polls /pending immediately instead of waiting
