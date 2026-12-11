@@ -47,14 +47,10 @@ Author: TG https://t.me/ziixiix
   but the code message arrives the moment the code is requested, so the
   monitor alerts immediately. The alert and the logs NEVER include the
   code digits themselves.
-  ⛔ 拒绝 buttons. If the owner taps 拒绝, the monitor tries to freeze
-  code delivery: a separate throwaway client requests ONE code and enters
-  a deliberately wrong code 5 times against it, aiming to trigger
-  Telegram's wrong-code limit (account can't receive/send codes for ~1h;
-  recovery time is recorded as an estimate). The freeze never touches
-  the monitor's own session, and the throwaway session file is deleted
-  after. While a freeze runs, code alerts are suppressed for 15 min
-  because the freeze itself generates a code message.
+  ⛔ 拒绝 buttons. If the owner taps 拒绝, the monitor runs the 2FA
+  protection (see below). While a protection runs, code alerts are
+  suppressed for 15 min because the protection itself generates a code
+  message.
   state file, wiping "code_processed", so a denied code event was frozen
   again on every 120 s poll. State saves now merge, and frozen event ids
   are also kept in memory for the process lifetime.
@@ -85,28 +81,20 @@ Author: TG https://t.me/ziixiix
   KV, changed with /set_guard and /set_revoke; env vars remain the
   fallback defaults). Alert texts use the configured minutes instead
   of fixed "5 分钟" / "10 分钟".
-  buttons: ✅ 同意 / 🧊 拒绝·冻结验证码 / 🔒 拒绝·冻结二级密码.
-  deny_code runs only the wrong-code freeze; deny_2fa runs only the 2FA
-  protection; a legacy "deny" (Worker <= 1.3.7, one 拒绝 button) still
-  runs both. No reply in 5 min auto-runs the 2FA protection ONLY, because
-  its block lasts until next day while the code-request block often
-  clears sooner. The /code-freeze report now carries a mode field
-  ("code" / "2fa" / "both") so the Worker can display which protection ran.
+  buttons: ✅ 同意 / 🔒 拒绝·冻结二级密码.
+  deny_2fa runs the 2FA protection; a stale "deny_code" or legacy "deny"
+  decision is treated as deny_2fa. No reply in 5 min auto-runs the 2FA
+  protection. The /code-freeze report carries a mode field ("2fa").
   5 min of silence (AUTO_CODE_AFTER=300, separate from the 10 min
-  new-device auto-revoke):
-  (1) 2FA protection FIRST — a throwaway client requests ONE fresh code,
-      the monitor captures that code from its own 777000 message (in
-      memory only, never logged, never sent anywhere), enters it
-      correctly to reach the 2FA step, then enters a deliberately wrong
-      2FA password 5 times to trigger PHONE_PASSWORD_FLOOD (recovery time estimated by trigger count in 24h: 1st-3rd 1h, 4th 6h, 5th+ 24h).
-      If the code is somehow accepted without 2FA, the throwaway client
-      logs out immediately and aborts.
-  (2) Code freeze — the existing wrong-code freeze (ONE code, entered
-      wrong 5 times). It runs after the 2FA protection; if the account
-      is already flooded by step (1), its code request may be refused
-      with FloodWait — that is reported honestly, not treated as a
-      failure of the protection, because the account is already locked.
-  Either layer also locks the owner out of new-device logins for the
+  new-device auto-revoke): the 2FA protection runs — a throwaway client
+  requests ONE fresh code, the monitor captures that code from its own
+  777000 message (in memory only, never logged, never sent anywhere),
+  enters it correctly to reach the 2FA step, then enters a deliberately
+  wrong 2FA password 5 times to trigger PHONE_PASSWORD_FLOOD (recovery
+  time estimated by trigger count in 24h: 1st-3rd 1h, 4th 6h, 5th+ 24h).
+  If the code is somehow accepted without 2FA, the throwaway client
+  logs out immediately and aborts.
+  The protection also locks the owner out of new-device logins for the
   same period; already-logged-in sessions are unaffected.
 - KV writes happen only on new-device events (via the Worker), never on
   every poll, so the Cloudflare free KV write limit is not a problem.
@@ -214,9 +202,7 @@ WORKER_URL = os.environ.get("WORKER_URL", "https://your-worker.your-subdomain.wo
 # custom User-Agent passes (verified: Mozilla UA -> 200, Python UA -> 403).
 WORKER_HEADERS = {"User-Agent": "TG-Guardian-Monitor/0.5.8"}
 
-WRONG_CODE = "00000"  # deliberately wrong code, only used to burn login attempts
-FREEZE_MAX_ATTEMPTS = 5
-FREEZE_SUPPRESS_SECONDS = 900  # 15 min
+PROTECTION_SUPPRESS_SECONDS = 900  # 15 min: suppress code alerts while a protection runs
 
 # 2FA protection (v0.4.6): a throwaway client requests ONE fresh code, the
 # monitor captures that code from its own 777000 message (in memory only,
@@ -432,8 +418,8 @@ def report_onboard(phone: str, state: str, detail: str = "") -> None:
 
 def report_code_alert(acct: Acct, event_id: int) -> bool:
     """Report a login-code request to the Worker; the Worker sends the owner
-    an alert with ✅ 同意 / 🧊 拒绝·冻结验证码 / 🔒 拒绝·冻结二级密码
-    buttons. Returns True if accepted."""
+    an alert with ✅ 同意 / 🔒 拒绝·冻结二级密码 buttons. Returns True if
+    accepted."""
     data = post_worker("/code-alert", {
         "account": acct.phone,
         "event_id": str(event_id),
@@ -614,7 +600,10 @@ async def execute_directive(kind: str, phone: str, ident: str, data: dict | None
             if data and ident not in known_ids and ident not in acct.freeze_done:
                 log.warning("[%s] Direct %s %s: unknown code event, skipping.", phone, kind, ident)
                 return True
-            mode = {"code_deny_code": "code", "code_deny_2fa": "2fa", "code_deny": "both"}[kind]
+            # All code-deny kinds run the 2FA protection only; the
+            # wrong-code freeze is removed (a stale "code_deny_code"
+            # or legacy "code_deny" decision is treated as deny_2fa).
+            mode = "2fa"
             done = await apply_code_decision(acct, ident, mode)
     except Exception as exc:  # noqa: BLE001 - a failed direct run must not kill the loop; the poll retries it
         log.warning("[%s] Direct %s %s failed, leaving it to the /pending poll: %s", phone, kind, ident, exc)
@@ -987,113 +976,6 @@ async def poll_777000(acct: Acct) -> None:
         log.warning("[%s] 777000 poll caught a code the handler missed (id=%s).", acct.phone, msg_id)
         alert_code_request(acct, msg_id)
 
-async def run_freeze(acct: Acct, event_id: str) -> dict:
-    """Owner tapped 拒绝 on a code alert: try to freeze code delivery.
-
-    A separate throwaway Telethon client (never the monitor's own session)
-    starts fresh logins with the account's phone number and enters a
-    deliberately wrong code up to 5 times, aiming to trigger Telegram's
-    wrong-code limit. Returns a result dict; the recovery time is an
-    estimate (Telegram does not publish the exact lockout length).
-    """
-    acct.suppress_until = time.time() + FREEZE_SUPPRESS_SECONDS  # 15 min: freeze codes must not re-alert
-    frozen_at = datetime.now(timezone.utc)
-    expected_recovery = frozen_at + timedelta(hours=1)
-    result = {
-        "event_id": str(event_id),
-        "frozen_at": frozen_at.strftime("%Y-%m-%dT%H:%M:%SZ"),
-        # Set only when the limit actually triggered; a freeze that never
-        # started must not carry a recovery time (v0.5.3).
-        "expected_recovery_at": "",
-        "attempts": 0,
-        "outcome": "未执行",
-        "triggered": False,
-    }
-    phone = acct.phone
-    freeze_client = None
-    try:
-        freeze_client = TelegramClient(f"tg_guardian_freeze_{phone}", int(API_ID), API_HASH)
-        await freeze_client.connect()
-        outcome = "已触发"
-        # One code request only: the same code is then entered wrong 5 times
-        # against its phone_code_hash. No need to request 5 separate codes.
-        try:
-            sent = await freeze_client.send_code_request(phone)
-            code_hash = sent.phone_code_hash
-        except FloodWaitError as exc:
-            result["outcome"] = f"限流 {exc.seconds} 秒，未开始"
-            log.warning("[%s] Freeze: flood wait %s s on code request.", phone, exc.seconds)
-            return result
-        except PhonePasswordFloodError:
-            # The password flood is already active, so code delivery is
-            # already blocked; the code freeze itself did not run.
-            result["outcome"] = "账号已处二级密码洪水中，无需冻结验证码"
-            log.warning("[%s] Freeze: password flood already active on code request.", phone)
-            return result
-        except PhoneNumberFloodError:
-            result["outcome"] = "验证码请求受限，未开始"
-            log.warning("[%s] Freeze: code-request flood on code request.", phone)
-            return result
-        for attempt in range(1, FREEZE_MAX_ATTEMPTS + 1):
-            try:
-                try:
-                    await freeze_client.sign_in(phone, WRONG_CODE, phone_code_hash=code_hash)
-                except PhoneCodeInvalidError:
-                    result["attempts"] += 1
-                    log.warning("[%s] Freeze attempt %d/%d: wrong code rejected as expected.",
-                                phone, attempt, FREEZE_MAX_ATTEMPTS)
-                    await asyncio.sleep(1)
-                    continue
-                except SessionPasswordNeededError:
-                    # The wrong code was somehow accepted: log this client out
-                    # at once and stop — it must never stay authorized.
-                    await freeze_client.log_out()
-                    outcome = "冻结用的登录竟被接受，已退出该会话"
-                    log.error("[%s] Freeze: unexpected sign-in success, logged out.", phone)
-                    break
-                # sign_in returned without error (should not happen with a
-                # wrong code): treat as a failed freeze attempt and stop.
-                outcome = "输错的验证码未被拒绝，已停止"
-                log.error("[%s] Freeze: wrong code was not rejected.", phone)
-                break
-            except PhoneCodeExpiredError:
-                outcome = "验证码已过期"
-                log.warning("[%s] Freeze: code expired during freeze.", phone)
-                break
-            except FloodWaitError as exc:
-                outcome = f"限流 {exc.seconds} 秒，已停止"
-                result["triggered"] = True
-                result["expected_recovery_at"] = expected_recovery.strftime("%Y-%m-%dT%H:%M:%SZ")
-                log.warning("[%s] Freeze: flood wait %s s.", phone, exc.seconds)
-                break
-            except Exception as exc:  # noqa: BLE001
-                outcome = f"中断：{exc}"
-                log.warning("[%s] Freeze interrupted: %s", phone, exc)
-                break
-        else:
-            # All 5 wrong entries were rejected without an explicit lockout
-            # error; Telegram's exact behaviour is not published, so the
-            # recovery time stays an estimate.
-            result["triggered"] = True
-            result["expected_recovery_at"] = expected_recovery.strftime("%Y-%m-%dT%H:%M:%SZ")
-        result["outcome"] = outcome
-    except Exception as exc:  # noqa: BLE001
-        result["outcome"] = f"失败：{exc}"
-        log.warning("[%s] Freeze failed: %s", phone, exc)
-    finally:
-        if freeze_client is not None:
-            try:
-                await freeze_client.disconnect()
-            except Exception:  # noqa: BLE001
-                pass
-        try:
-            session_file = f"tg_guardian_freeze_{phone}.session"
-            if os.path.exists(session_file):
-                os.remove(session_file)
-        except OSError:
-            pass
-    return result
-
 
 async def run_2fa_flood_nocode(acct: Acct) -> dict:
     """No-code 2FA attempt: use the monitor's own already-authorized
@@ -1208,7 +1090,7 @@ async def run_2fa_flood(acct: Acct, event_id: str) -> dict:
         }
     log.warning("[%s] 2FA nocode path did not flood (%s); falling back to login flow.",
                 acct.phone, nocode.get("twofa_outcome"))
-    acct.suppress_until = time.time() + FREEZE_SUPPRESS_SECONDS  # 15 min: own codes must not re-alert
+    acct.suppress_until = time.time() + PROTECTION_SUPPRESS_SECONDS  # 15 min: own codes must not re-alert
     phone = acct.phone
     frozen_at = datetime.now(timezone.utc)
     expected_recovery = frozen_at + timedelta(hours=1)
@@ -1359,55 +1241,23 @@ async def run_2fa_flood(acct: Acct, event_id: str) -> dict:
     return result
 
 
-async def run_combined_protection(acct: Acct, event_id: str) -> dict:
-    """Run both code protections for one denied / unanswered code event.
-
-    Order matters: the 2FA protection runs FIRST because its block lasts
-    until next day (the stronger, longer layer). The wrong-code freeze
-    runs after it; if the account is already flooded by the 2FA step, the
-    freeze's code request may be refused with FloodWait — that is reported
-    honestly in its outcome, not treated as a failure of the protection,
-    because the account is already locked.
-    Returns the combined result dict for POST /code-freeze.
-    """
-    twofa = await run_2fa_flood(acct, event_id)
-    freeze = await run_freeze(acct, event_id)
-    combined = dict(freeze)
-    combined["twofa_attempts"] = twofa.get("twofa_attempts", 0)
-    combined["twofa_outcome"] = twofa.get("twofa_outcome", "")
-    combined["twofa_triggered"] = bool(twofa.get("triggered"))
-    # Recovery time comes only from a layer that actually triggered; if
-    # neither did, there is nothing to recover from.
-    if not combined.get("triggered") and twofa.get("triggered"):
-        combined["expected_recovery_at"] = twofa.get("expected_recovery_at", "")
-    return combined
-
-
 async def run_protection(acct: Acct, event_id: str, mode: str) -> dict:
-    """Run one code protection for a decided code event and return the
-    /code-freeze payload. mode is "code" (wrong-code freeze only),
-    "2fa" (2FA protection only) or "both" (2FA first, then code freeze)."""
-    if mode == "code":
-        result = await run_freeze(acct, event_id)
-        result["mode"] = "code"
-        return result
-    if mode == "2fa":
-        twofa = await run_2fa_flood(acct, event_id)
-        now = datetime.now(timezone.utc)
-        return {
-            "event_id": str(event_id),
-            "frozen_at": now.strftime("%Y-%m-%dT%H:%M:%SZ"),
-            "expected_recovery_at": twofa.get("expected_recovery_at", ""),
-            "mode": "2fa",
-            "attempts": 0,
-            "outcome": "",
-            "twofa_attempts": twofa.get("twofa_attempts", 0),
-            "twofa_outcome": twofa.get("twofa_outcome", ""),
-            "twofa_triggered": bool(twofa.get("triggered")),
-        }
-    result = await run_combined_protection(acct, event_id)
-    result["mode"] = "both"
-    return result
+    """Run the 2FA protection for a decided code event and return the
+    /code-freeze payload. mode is "2fa"; any other value (a stale "code"
+    or "both" decision) is treated as "2fa"."""
+    twofa = await run_2fa_flood(acct, event_id)
+    now = datetime.now(timezone.utc)
+    return {
+        "event_id": str(event_id),
+        "frozen_at": now.strftime("%Y-%m-%dT%H:%M:%SZ"),
+        "expected_recovery_at": twofa.get("expected_recovery_at", ""),
+        "mode": "2fa",
+        "attempts": 0,
+        "outcome": "",
+        "twofa_attempts": twofa.get("twofa_attempts", 0),
+        "twofa_outcome": twofa.get("twofa_outcome", ""),
+        "twofa_triggered": bool(twofa.get("triggered")),
+    }
 
 def settings_from(per: dict) -> dict:
     """Worker settings for one account, with env defaults.
@@ -1476,7 +1326,7 @@ def mark_code_allowed(acct: Acct, event_id: str) -> bool:
 
 
 async def apply_code_decision(acct: Acct, event_id: str, mode: str, auto: bool = False, auto_code_after: int = AUTO_CODE_AFTER) -> bool:
-    """Run one code protection (freeze / 2FA / both) for a decided event.
+    """Run the 2FA protection for a decided event.
 
     Shared by the /pending poll path (process_code_events) and the direct
     wake-up path (execute_directive). Marks the event processed (local
@@ -1487,13 +1337,12 @@ async def apply_code_decision(acct: Acct, event_id: str, mode: str, auto: bool =
     processed = set(state.get("code_processed", [])) | acct.freeze_done
     if event_id in processed:
         return False
-    mode_name = {"code": "冻结验证码功能", "2fa": "冻结二级密码", "both": "冻结验证码功能并触发Flood保护"}[mode]
+    # The wrong-code freeze is removed: any mode is treated as "2fa".
+    mode = "2fa"
+    mode_name = "冻结二级密码"
     auto_minutes = auto_code_after // 60
     log.warning("[%s] Owner decision on code request %s: %s.", acct.phone, event_id, mode_name)
-    if mode == "2fa":
-        doing = "🧊 TG Guardian：正在处理，过程中如果再收到验证码消息，忽略即可。"
-    else:
-        doing = f"🧊 TG Guardian：正在{mode_name}，过程中会再收到验证码消息，忽略即可。"
+    doing = "🔒 TG Guardian：正在处理，过程中如果再收到验证码消息，忽略即可。"
     send_bot_alert(
         doing
         + (f"\n\n（{auto_minutes} 分钟无回复，自动冻结。）" if auto else ""),
@@ -1521,7 +1370,7 @@ async def apply_code_decision(acct: Acct, event_id: str, mode: str, auto: bool =
         result["expected_recovery_at"] = _resp["expected_recovery_at"]
         result["estimate_hours"] = _resp.get("estimate_hours") or 1
         result["flood_count"] = _resp.get("flood_count")
-    if mode in ("2fa", "both") and result.get("twofa_triggered"):
+    if result.get("twofa_triggered"):
         # Stamp the last real Flood trigger so a burst of overdue
         # alerts cannot stack trigger counts (v0.5.29 coalescing).
         save_account_state(acct.phone, {"last_flood_at": time.time()})
@@ -1529,17 +1378,11 @@ async def apply_code_decision(acct: Acct, event_id: str, mode: str, auto: bool =
     acct.freeze_done.add(event_id)
     save_account_state(acct.phone, {"code_processed": sorted(processed)})
     recovery = _sgt_short(result["expected_recovery_at"])
-    title = {"code": "🧊 TG Guardian：验证码冻结结果",
-             "2fa": "🔒 TG Guardian：Flood保护结果",
-             "both": "🧊 TG Guardian：验证码冻结 + Flood保护结果"}[mode]
+    title = "🔒 TG Guardian：Flood保护结果"
     lines = [title, ""]
     if auto:
         lines.append(f"（{auto_code_after // 60} 分钟无回复，自动冻结二级密码。）")
-    if mode in ("code", "both"):
-        lines.append(f"验证码冻结：{result['outcome']}")
-        lines.append(f"验证码输错次数：{result['attempts']} 次")
-    if mode in ("2fa", "both"):
-        lines.append(f"Flood保护：{result.get('twofa_outcome', '')}")
+    lines.append(f"Flood保护：{result.get('twofa_outcome', '')}")
     lines.append(f"预计恢复时间：{recovery}")
     lines.append("")
     if result.get("flood_count"):
@@ -1597,7 +1440,7 @@ async def process_code_events(acct: Acct, data: dict) -> None:
         if not event_id or event_id in processed:
             continue
         auto = False
-        mode = None  # "code" | "2fa" | "both"
+        mode = None  # "2fa" only
         if status == "pending":
             # No owner reply within the configured time -> auto-run the
             # 2FA protection ONLY (default 5 min; /set_guard changes it).
@@ -1628,12 +1471,15 @@ async def process_code_events(acct: Acct, data: dict) -> None:
             mark_code_allowed(acct, event_id)
             processed.add(event_id)
         elif status == "deny_code":
-            mode = "code"
+            # Stale decision from before the wrong-code freeze was
+            # removed: treated as deny_2fa.
+            mode = "2fa"
         elif status == "deny_2fa":
             mode = "2fa"
         elif status == "deny":
-            # Legacy Worker (<= 1.3.7) with a single 拒绝 button: run both.
-            mode = "both"
+            # Legacy Worker (<= 1.3.7) with a single 拒绝 button: treated
+            # as deny_2fa.
+            mode = "2fa"
         if mode:
             if await apply_code_decision(acct, event_id, mode, auto, auto_code_after):
                 processed.add(event_id)
