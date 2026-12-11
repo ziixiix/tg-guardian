@@ -1,5 +1,5 @@
 """
-TG Guardian MTProto Monitor v0.5.30
+TG Guardian MTProto Monitor v0.5.31
 Author: TG https://t.me/ziixiix
   777000 message with 5-6 digits counts (the handler is already restricted
   to sender 777000). Added poll_777000: every session check also reads the
@@ -149,7 +149,7 @@ logging.basicConfig(
 )
 log = logging.getLogger("tg-guardian-mtproto")
 
-VERSION = "v0.5.30"
+VERSION = "v0.5.31"
 
 def norm_phone(p) -> str:
     """Digits-only phone. The Worker normalizes phones to digits-only,
